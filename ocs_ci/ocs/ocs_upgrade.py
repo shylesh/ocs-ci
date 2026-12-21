@@ -21,6 +21,10 @@ from ocs_ci.deployment.deployment import (
 )
 from ocs_ci.utility.deployment import get_and_apply_idms_from_catalog
 from ocs_ci.deployment.disconnected import prepare_disconnected_ocs_deployment
+from ocs_ci.deployment.helpers.pinned_catalog_helpers import (
+    is_pinned_operation,
+    verify_pinned_catalog_state,
+)
 from ocs_ci.deployment.helpers.external_cluster_helpers import (
     ExternalCluster,
     get_external_cluster_client,
@@ -1140,7 +1144,13 @@ def run_ocs_upgrade(
                 or parsed_versions[1].minor != parsed_versions[0].minor
             )
 
-            if version_change and not upgrade_in_current_source:
+            # upgrade_in_current_source normally disables the check, because the
+            # live catalog legitimately carries newer builds of the current
+            # channel. A pinned disconnected upgrade mirrors only the pinned
+            # builds, so there the check is valid and catches a leaked pin.
+            if version_change and (
+                not upgrade_in_current_source or is_pinned_operation()
+            ):
                 # Y-stream upgrade: check for unexpected builds in current channel
                 log.info(
                     f"Y-stream upgrade ({original_ocs_version} -> {upgrade_version}). "
@@ -1372,6 +1382,10 @@ def run_ocs_upgrade(
             upgrade_ocs.get_parsed_versions()[1],
             upgrade_ocs.version_before_upgrade,
         )
+
+    # pinned disconnected upgrade: the cluster and the mirrored catalog must
+    # match the pins (no-op for any other upgrade)
+    verify_pinned_catalog_state()
 
     verify_nb_db_psql_version(check_image_name_version=False)
 

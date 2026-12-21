@@ -1,0 +1,52 @@
+---
+# S1: pinned disconnected Z-stream ODF upgrade, live (GA) catalog -> live (GA) catalog.
+#
+# Scenario: ODF 4.21.z-N  ->  ODF 4.21.latest  (same minor, non-consecutive builds)
+#
+# What this exercises that a Y-stream run does not:
+#   * the ImageSetConfig carries ONE channel per package with a real
+#     minVersion..maxVersion range (not min == max),
+#   * OLM has to decide between jumping straight to the target and walking
+#     the "replaces" chain through the intermediate builds,
+#   * the live catalog is used on both sides of the upgrade.
+#
+# Usage (combine with the usual deployment configuration):
+#
+#   run-ci ... \
+#     --ocsci-conf conf/ocsci/live_deployment.yaml \
+#     --ocsci-conf conf/ocsci/disconnected_upgrade_pinned_zstream.yaml \
+#     --ocsci-conf conf/upgrade/upgrade_in_current_source.yaml \
+#     tests/functional/upgrade/test_upgrade.py::test_upgrade
+#
+# Both ocs_version and upgrade_ocs_version must be the same minor. Deploy
+# runs with disconnected_z_minus_n builds behind the latest, the upgrade goes
+# to the latest build (upgrade_disconnected_z_minus_n: 0).
+#
+# conf/upgrade/upgrade_in_current_source.yaml is required: without it the
+# upgrade falls back to UPGRADE.upgrade_ocs_registry_image (a dev catalog)
+# instead of the live redhat-operator-index.
+#
+# After the run the pinned-catalog guardrails verify the cluster against the
+# pins (see docs/disconnected_pinned_upgrade.md). Expect them to report:
+#   * InstallPlan ledger and the count of the plans created by the operation,
+#   * no CSV / Subscription / InstallPlan above the pinned build,
+#   * the mirrored catalog serving nothing outside the pinned range,
+#   * every odf-dependencies requirement installed at its exact version.
+ENV_DATA:
+  # the same minor on both sides; adjust to the minor under test
+  ocs_version: "4.21"
+DEPLOYMENT:
+  disconnected: true
+  # deploy the 8th newest build of the minor; the live catalog has to carry at
+  # least 9 builds, otherwise the oldest one is used and a warning is logged
+  disconnected_z_minus_n: 8
+  # the OLM graph has one pinned range, so a bigger number of InstallPlans
+  # than the default (2) means OLM walked intermediate builds. Uncomment to
+  # tolerate that when it is expected (e.g. to record how far OLM walks):
+  # pinned_max_install_plans: 10
+UPGRADE:
+  upgrade: true
+  upgrade_ocs_version: "4.21"
+  pinned_upgrade: true
+  # 0 = the latest build of the target minor in the live catalog
+  upgrade_disconnected_z_minus_n: 0

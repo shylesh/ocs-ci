@@ -169,6 +169,11 @@ version.
 * `upgrade_pinned_to_channel`, `upgrade_pinned_to_version` - explicit channel and version for the target
   ODF build in a pinned disconnected upgrade (e.g. `stable-4.21`, `4.21.11-rhodf`). If omitted, they are
   automatically deduced from `upgrade_ocs_version` and the target catalog index.
+* `pinned_upgrade` (in `UPGRADE`) - mark the disconnected upgrade as pinned without setting any version,
+  the target then resolves to the latest build of the target minor.
+* `pinned_max_install_plans` - maximum number of InstallPlans a pinned disconnected install/upgrade may
+  create (default `2`). The pinned catalog is verified after the run, more plans mean OLM moved
+  somewhere it was not asked to. See `docs/disconnected_pinned_upgrade.md`.
 * `customized_deployment_storage_class` - Customize the storage class type in the deployment.
 * `ibmcloud_disable_addon` - Disable OCS addon
 * `sc_encryption` - Enable StorageClass encryption.

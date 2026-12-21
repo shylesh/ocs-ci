@@ -14,17 +14,31 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 
 import yaml
 
 from ocs_ci.framework import config
 from ocs_ci.helpers.disconnected import get_oc_mirror_tool, get_opm_tool
+from ocs_ci.deployment.helpers.pinned_catalog_helpers import (
+    DEPENDENCY_HUB_PACKAGE,
+    clear_pinned_state,
+    extract_required_packages,
+    is_exact_version,
+    record_pinned_state,
+    version_sort_key,
+)
 from ocs_ci.deployment.helpers.idms_parser import (
     convert_idms_to_registries_conf,
     extract_image_content_sources,
 )
 from ocs_ci.ocs import constants
-from ocs_ci.ocs.exceptions import CommandFailed, NotFoundError
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    NotFoundError,
+    PinnedCatalogViolation,
+    UnexpectedDeploymentConfiguration,
+)
 from ocs_ci.ocs.resources.catalog_source import CatalogSource, disable_default_sources
 from ocs_ci.utility.deployment import (
     get_and_apply_idms_from_catalog,
@@ -410,7 +424,10 @@ def _render_catalog(index_image, packages):
 
     Returns:
         dict: {package: {"versions": {version: set(channel names)},
-                         "default_channel": str or None}}
+                         "default_channel": str or None,
+                         "requires": {version: {required package: versionRange}}}}
+            "requires" holds the `olm.package.required` properties of each
+            bundle (only bundles which declare any, e.g. odf-dependencies).
             Packages absent from the catalog map to empty data.
 
     Raises:
@@ -431,6 +448,7 @@ def _render_catalog(index_image, packages):
     # olm.bundle and olm.channel blobs of a package.
     bundle_versions = {pkg: {} for pkg in wanted}
     bundle_channels = {pkg: {} for pkg in wanted}
+    bundle_requires = {pkg: {} for pkg in wanted}
     default_channels = {}
 
     # opm render has no --authfile flag; credentials must be supplied via
@@ -478,7 +496,12 @@ def _render_catalog(index_image, packages):
                     continue
 
                 _collect_catalog_blob(
-                    obj, wanted, bundle_versions, bundle_channels, default_channels
+                    obj,
+                    wanted,
+                    bundle_versions,
+                    bundle_channels,
+                    default_channels,
+                    bundle_requires,
                 )
         except CommandFailed as ex:
             # A killed or failed opm truncates its output mid-document. Hold the
@@ -510,20 +533,29 @@ def _render_catalog(index_image, packages):
     catalog = {}
     for pkg in wanted:
         versions = {}
+        requires = {}
         for bundle_name, version in bundle_versions[pkg].items():
             versions.setdefault(version, set()).update(
                 bundle_channels[pkg].get(bundle_name, set())
             )
+            if bundle_name in bundle_requires[pkg]:
+                requires[version] = bundle_requires[pkg][bundle_name]
         catalog[pkg] = {
             "versions": versions,
             "default_channel": default_channels.get(pkg),
+            "requires": requires,
         }
         logger.debug(f"Catalog {index_image}: {pkg} has {len(versions)} build(s)")
     return catalog
 
 
 def _collect_catalog_blob(
-    obj, wanted, bundle_versions, bundle_channels, default_channels
+    obj,
+    wanted,
+    bundle_versions,
+    bundle_channels,
+    default_channels,
+    bundle_requires=None,
 ):
     """Accumulate one declarative-config blob into the per-package maps.
 
@@ -534,6 +566,8 @@ def _collect_catalog_blob(
         bundle_channels (dict): pkg -> {bundle name: set(channels)}, updated
             in place
         default_channels (dict): pkg -> defaultChannel, updated in place
+        bundle_requires (dict): pkg -> {bundle name: {required pkg: range}},
+            updated in place (optional)
     """
     schema = obj.get("schema")
     # olm.package blobs name the package in "name", everything else references
@@ -557,6 +591,10 @@ def _collect_catalog_blob(
         version = _version_from_bundle_name(pkg, bundle_name)
         if version:
             bundle_versions[pkg][bundle_name] = version
+            if bundle_requires is not None:
+                required = extract_required_packages(obj.get("properties"))
+                if required:
+                    bundle_requires[pkg][bundle_name] = required
 
 
 def _sort_versions(versions):
@@ -574,10 +612,7 @@ def _sort_versions(versions):
         list[str]: ascending, duplicates removed
     """
 
-    def _sort_key(version):
-        return (tuple(int(x) for x in re.findall(r"\d+", version)), version)
-
-    return sorted(set(versions), key=_sort_key)
+    return sorted(set(versions), key=version_sort_key)
 
 
 def get_catalog_package_versions(index_image, package, minor_version, catalog=None):
@@ -716,6 +751,92 @@ def _pick_channel(package_data, version):
     return sorted(channels)[0]
 
 
+def validate_pins_satisfy_dependencies(
+    catalog, pinned_versions, hub_package=DEPENDENCY_HUB_PACKAGE
+):
+    """
+    Check that the resolved pins can satisfy the operator dependency set.
+
+    odf-dependencies declares every package it needs with an EXACT version
+    (olm.package.required, versionRange="4.22.11-rhodf"). If any of those
+    packages is not pinned (it would be mirrored with all its versions, which
+    lets OLM drift), or is pinned to a different build, or has no build at the
+    required version at all, OLM fails later with ConstraintsNotSatisfiable —
+    after the (long) mirroring and, for upgrades, in the middle of the upgrade.
+    Fail here instead, before anything is mirrored.
+
+    The data comes from the already rendered catalog, no extra `opm` call is
+    needed. Nothing is checked when the hub package is not pinned (ODF < 4.18)
+    or declares no dependencies.
+
+    Args:
+        catalog (dict): rendered catalog, see _render_catalog()
+        pinned_versions (dict): pin map built by resolve_pinned_versions() or
+            resolve_pinned_upgrade_versions()
+        hub_package (str): package declaring the dependency set
+
+    Raises:
+        PinnedCatalogViolation: if a required package is not pinned, is pinned
+            to a different version, or the version is absent in the catalog
+    """
+    hub_pin = pinned_versions.get(hub_package)
+    if not hub_pin:
+        return
+
+    problems = []
+    for side in ("from", "to"):
+        hub_entry = hub_pin.get(side)
+        if not hub_entry:
+            continue
+        required = (
+            catalog.get(hub_package, {}).get("requires", {}).get(hub_entry["version"])
+        )
+        if not required:
+            logger.debug(
+                "%s %s declares no required packages in the catalog, "
+                "skipping dependency check of the '%s' pins",
+                hub_package,
+                hub_entry["version"],
+                side,
+            )
+            continue
+        for dependency, version_range in sorted(required.items()):
+            label = (
+                f"{hub_package} {hub_entry['version']} ({side}) requires {dependency}"
+            )
+            dependency_pin = pinned_versions.get(dependency, {}).get(side)
+            if not dependency_pin:
+                present = (
+                    version_range in catalog.get(dependency, {}).get("versions", {})
+                    if is_exact_version(version_range)
+                    else None
+                )
+                reason = (
+                    "no build with this version exists in the catalog"
+                    if present is False
+                    else "it is not pinned, so oc-mirror would mirror every "
+                    "version (or none) and OLM could drift"
+                )
+                problems.append(f"{label} {version_range}, but {reason}")
+            elif (
+                is_exact_version(version_range)
+                and dependency_pin["version"] != version_range
+            ):
+                problems.append(
+                    f"{label} exactly {version_range}, but it is pinned to "
+                    f"{dependency_pin['version']}"
+                )
+
+    if problems:
+        raise PinnedCatalogViolation(
+            "The resolved pins cannot satisfy the operator dependency set; "
+            "OLM would fail with ConstraintsNotSatisfiable. If a required "
+            "package is missing from the pins, check "
+            "constants.DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION for the "
+            "ODF version.\n  " + "\n  ".join(problems)
+        )
+
+
 def resolve_pinned_versions(
     index_image,
     packages,
@@ -787,6 +908,8 @@ def resolve_pinned_versions(
             unpinned.append(package)
             continue
         pinned_versions[package] = {"to": {"channel": channel, "version": version}}
+
+    validate_pins_satisfy_dependencies(catalog, pinned_versions)
 
     logger.info(
         "Pinned %s package(s) to the z-%s build of %s (%s): %s",
@@ -1098,6 +1221,8 @@ def resolve_pinned_upgrade_versions(
             pinned_versions[package] = pin
         else:
             unpinned.append(package)
+
+    validate_pins_satisfy_dependencies(catalog, pinned_versions)
 
     pin_summary = []
     for pkg, p in sorted(pinned_versions.items()):
@@ -1582,6 +1707,43 @@ def mirror_index_image_via_oc_mirror(
                 logger.warning(f"Failed to archive registries.conf file: {e}")
 
 
+def validate_index_matches_target(index_image, target_minor):
+    """
+    Fail early if a live Red Hat operator index is too old for the target ODF.
+
+    The redhat-operator-index is tagged with the OCP version (v4.21) and is
+    cumulative: it carries ODF up to the same minor, never newer. Running an
+    upgrade to ODF 4.22 while the OCP-based tag still resolves to v4.21 (e.g.
+    the ODF upgrade run on its own, before the OCP upgrade) mirrors a catalog
+    without any 4.22 bundle, and the resolver reports a misleading "No builds
+    found". Dev catalogs (ocs-registry:4.22.13-2.konflux) are not tagged like
+    this and are not checked.
+
+    Args:
+        index_image (str): catalog index image URL
+        target_minor (str): major.minor of the ODF version to install/upgrade
+            to, e.g. "4.22"
+
+    Raises:
+        UnexpectedDeploymentConfiguration: if the index minor is lower than the
+            target ODF minor
+    """
+    match = re.search(r":v(\d+)\.(\d+)$", index_image)
+    if not match:
+        return
+    index_minor = (int(match.group(1)), int(match.group(2)))
+    target = tuple(int(part) for part in target_minor.split(".")[:2])
+    if index_minor < target:
+        raise UnexpectedDeploymentConfiguration(
+            f"The catalog {index_image} carries ODF up to "
+            f"{index_minor[0]}.{index_minor[1]}, but ODF {target_minor} is the "
+            "target. The tag follows the running OCP version "
+            f"({get_ocp_version()}); upgrade OCP first, or use a dev catalog "
+            "(UPGRADE.upgrade_ocs_registry_image) without "
+            "UPGRADE.upgrade_in_current_source."
+        )
+
+
 def prepare_disconnected_ocs_deployment(upgrade=False):
     """
     Prepare disconnected ocs deployment:
@@ -1709,6 +1871,14 @@ def prepare_disconnected_ocs_deployment(upgrade=False):
                 )
             )
 
+        validate_index_matches_target(index_image, target_minor)
+        logger.info(
+            "Resolving %s from %s catalog %s",
+            "the upgrade target" if upgrade else "the install version",
+            "live" if re.search(r":v\d+\.\d+$", index_image) else "dev",
+            index_image,
+        )
+
         pinned_versions = None
         if upgrade:
             # Differentiate PINNED disconnected upgrade VS FULL (unpinned) disconnected upgrade:
@@ -1814,11 +1984,29 @@ def prepare_disconnected_ocs_deployment(upgrade=False):
                     )
                     config.DEPLOYMENT["subscription_plan_approval"] = "Manual"
 
+        if pinned_versions:
+            # Remember what the operation is expected to leave behind, before
+            # the catalog changes, so that verify_pinned_catalog_state() can
+            # compare the cluster with the pins afterwards.
+            record_pinned_state("upgrade" if upgrade else "install", pinned_versions)
+        else:
+            clear_pinned_state()
+
+        mirror_started = time.monotonic()
         mirrored_index_image = mirror_index_image_via_oc_mirror(
             index_image,
             required_packages,
             idms=idms,
             pinned_versions=pinned_versions,
+        )
+        # A sudden jump of the mirroring time between runs of the same
+        # scenario is the first sign that the pinning silently stopped working
+        # (the whole catalog is mirrored instead of the pinned builds).
+        logger.info(
+            "Mirroring of %s package(s)%s took %.0f seconds",
+            len(required_packages),
+            f" ({len(pinned_versions)} pinned)" if pinned_versions else " (unpinned)",
+            time.monotonic() - mirror_started,
         )
     logger.debug(f"mirrored_index_image: {mirrored_index_image}")
 

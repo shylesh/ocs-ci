@@ -884,6 +884,16 @@ class UnexpectedCatalogBuildException(Exception):
     pass
 
 
+class PinnedCatalogViolation(Exception):
+    """
+    Raised when a pinned (z-n) disconnected install or upgrade does not match
+    its pins: either the resolved pins cannot satisfy the operator dependency
+    set, or the cluster/catalog state after the run drifted from the pins.
+    """
+
+    pass
+
+
 class NodeBMCUnreachableError(Exception):
     """
     Raised when a node's BMC is unreachable from any MGem during IBMHCI init.

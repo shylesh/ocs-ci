@@ -3217,16 +3217,20 @@ DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.21"] = (
     DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.20"]
 )
 
-# the list is gathered via following command (run it on one line!)
-# opm-rhel9 render quay.io/rhceph-dev/ocs-registry:4.22.0-65.konflux -o json |
-#   jq 'select(.name=="odf-dependencies.v4.22.0-65.stable") | .properties[] |
+# the odf-dependencies list is gathered via following command (run it on one
+# line!), it has to be re-checked against the GA builds, because the set of
+# dependencies changes between the konflux builds and GA:
+# opm-rhel9 render registry.redhat.io/redhat/redhat-operator-index:v4.22 -o json |
+#   jq 'select(.name=="odf-dependencies.v4.22.0-rhodf") | .properties[] |
 #   select(.type=="olm.package.required") | .value.packageName'
-DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION[
-    "4.22"
-] = DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.20"] + [
-    "ceph-volsync-plugin-operator",
-    "ocs-tls-profiles",
-]
+# Compared to 4.20/4.21, 4.22 does not need "cnsa-dependencies" and adds
+# "ocs-tls-profiles". "ceph-volsync-plugin-operator" was present in the konflux
+# 4.22.0-65 build of odf-dependencies, but it is not required by any GA build.
+DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.22"] = [
+    package
+    for package in DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.20"]
+    if package != "cnsa-dependencies"
+] + ["ocs-tls-profiles"]
 
 DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.23"] = (
     DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION["4.22"]

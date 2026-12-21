@@ -20,6 +20,7 @@ and functionality using AWS and other supported platforms.
    code_review.md
    coding_guidelines.md
    debugging.md
+   disconnected_pinned_upgrade.md
    fixture_usage.md
    getting_started.md
    graceful_stop_feature.md

@@ -56,6 +56,9 @@ from ocs_ci.deployment.helpers.lso_helpers import (
     cleanup_nodes_for_lso_install,
 )
 from ocs_ci.deployment.disconnected import prepare_disconnected_ocs_deployment
+from ocs_ci.deployment.helpers.pinned_catalog_helpers import (
+    verify_pinned_catalog_state,
+)
 from ocs_ci.deployment.metallb import MetalLBInstaller
 from ocs_ci.framework import config
 from ocs_ci.utility.iscsi_config import iscsi_setup
@@ -2713,6 +2716,10 @@ class Deployment(object):
                     )
                 )
         self.odf_deployments_check()
+
+        # pinned disconnected install: the cluster and the mirrored catalog
+        # must match the pins (no-op for any other deployment)
+        verify_pinned_catalog_state()
 
         # Change monitoring backend to OCS
         if config.ENV_DATA.get("monitoring_enabled") and config.ENV_DATA.get(

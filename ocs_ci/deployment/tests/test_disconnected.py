@@ -11,7 +11,12 @@ import json
 import pytest
 
 from ocs_ci.deployment import disconnected
-from ocs_ci.ocs.exceptions import CommandFailed, NotFoundError
+from ocs_ci.ocs.exceptions import (
+    CommandFailed,
+    NotFoundError,
+    PinnedCatalogViolation,
+    UnexpectedDeploymentConfiguration,
+)
 
 
 def encode_pretty(*documents):
@@ -232,6 +237,32 @@ class TestRenderCatalog:
         assert catalog["missing-operator"] == {
             "versions": {},
             "default_channel": None,
+            "requires": {},
+        }
+
+    def test_collects_required_packages_of_bundles(self, render):
+        documents = build_catalog_documents(
+            "odf-dependencies", ["4.21.8-rhodf"], "stable-4.21"
+        )
+        documents[1]["properties"] += [
+            {
+                "type": "olm.package.required",
+                "value": {
+                    "packageName": "ocs-operator",
+                    "versionRange": "4.21.8-rhodf",
+                },
+            },
+            {
+                "type": "olm.package.required",
+                "value": {"packageName": "recipe", "versionRange": "4.21.8-rhodf"},
+            },
+        ]
+        catalog = render(documents, ["odf-dependencies"])
+        assert catalog["odf-dependencies"]["requires"] == {
+            "4.21.8-rhodf": {
+                "ocs-operator": "4.21.8-rhodf",
+                "recipe": "4.21.8-rhodf",
+            }
         }
 
 
@@ -699,6 +730,7 @@ class TestPinnedInstallManualApproval:
             ),
             mock.patch.object(disconnected, "disable_default_sources"),
             mock.patch.object(disconnected, "login_to_mirror_registry"),
+            mock.patch.object(disconnected, "record_pinned_state"),
             mock.patch.object(
                 disconnected, "get_and_apply_idms_from_catalog", return_value=None
             ),
@@ -850,9 +882,10 @@ class TestPrepareDisconnectedOcsDeploymentUpgrade:
             }
         }
 
-        captured_kwargs = {}
+        captured_kwargs = {"events": []}
 
         def fake_mirror(index_image, packages, **kwargs):
+            captured_kwargs["events"].append(("mirror", ()))
             captured_kwargs["index_image"] = index_image
             captured_kwargs["packages"] = packages
             captured_kwargs["pinned_versions"] = kwargs.get("pinned_versions")
@@ -880,6 +913,18 @@ class TestPrepareDisconnectedOcsDeploymentUpgrade:
             ),
             mock.patch.object(
                 disconnected, "get_installed_odf_versions", return_value={}
+            ),
+            mock.patch.object(
+                disconnected,
+                "record_pinned_state",
+                side_effect=lambda *args, **kw: captured_kwargs["events"].append(
+                    ("record", args)
+                ),
+            ),
+            mock.patch.object(
+                disconnected,
+                "clear_pinned_state",
+                side_effect=lambda: captured_kwargs["events"].append(("clear", ())),
             ),
             mock.patch.object(
                 disconnected,
@@ -994,3 +1039,293 @@ class TestPrepareDisconnectedOcsDeploymentUpgrade:
         pins = kwargs.get("pinned_versions")
         assert pins is not None
         assert pins["odf-operator"]["to"]["version"] == "4.21.9-rhodf"
+
+    def test_pinned_upgrade_records_state_before_mirroring(self):
+        """The InstallPlan snapshot must precede the catalog change."""
+        kwargs, _ = self._run_upgrade_prepare(
+            upgrade_overrides={
+                "upgrade_disconnected_z_minus_n": 0,
+                "upgrade_ocs_version": "4.21",
+                "upgrade_pinned_from_version": "4.20.10-rhodf",
+            }
+        )
+        names = [name for name, _ in kwargs["events"]]
+        assert names == ["record", "mirror"]
+        assert kwargs["events"][0][1][0] == "upgrade"
+
+    def test_unpinned_upgrade_clears_any_stale_state(self):
+        kwargs, _ = self._run_upgrade_prepare(
+            upgrade_overrides={"upgrade_ocs_version": "4.21"}
+        )
+        assert [name for name, _ in kwargs["events"]] == ["clear", "mirror"]
+
+    def test_live_index_older_than_the_target_fails_before_mirroring(self):
+        """§7(c): v4.21 index while upgrading to ODF 4.22."""
+        import unittest.mock as mock
+
+        captured = {}
+
+        def run():
+            return self._run_upgrade_prepare(
+                upgrade_overrides={
+                    "upgrade_ocs_version": "4.22",
+                    "upgrade_in_current_source": True,
+                },
+                deployment_overrides={
+                    "live_deployment": True,
+                    "cs_redhat_operators_image": "registry.redhat.io/redhat/redhat-operator-index",
+                },
+            )
+
+        with (
+            mock.patch.object(disconnected, "get_ocp_version", return_value="4.21"),
+            mock.patch.object(
+                disconnected,
+                "validate_index_matches_target",
+                wraps=disconnected.validate_index_matches_target,
+            ) as validate,
+        ):
+            kwargs, _ = run()
+            captured["calls"] = validate.call_args_list
+        assert captured["calls"], "the index check was not reached"
+        assert captured["calls"][0].args == (
+            "registry.redhat.io/redhat/redhat-operator-index:v4.21",
+            "4.22",
+        )
+        # prepare() swallows exceptions in this fixture; the check raising
+        # means nothing was mirrored
+        assert "mirror" not in [name for name, _ in kwargs["events"]]
+
+
+def _dependency_catalog(hub_requires, versions=("4.21.8-rhodf",), packages=None):
+    """Build a rendered catalog where odf-dependencies requires ``hub_requires``.
+
+    Args:
+        hub_requires (dict): {required package: versionRange} of the hub
+        versions (iterable): builds of every package
+        packages (iterable): packages present in the catalog, defaults to
+            odf-operator, odf-dependencies and everything in ``hub_requires``
+
+    Returns:
+        dict: catalog in the shape returned by _render_catalog()
+    """
+    names = (
+        set(packages or []) | {"odf-operator", "odf-dependencies"} | set(hub_requires)
+    )
+    catalog = {
+        name: {
+            "versions": {version: {"stable-4.21"} for version in versions},
+            "default_channel": "stable-4.21",
+            "requires": {},
+        }
+        for name in names
+    }
+    for version in versions:
+        catalog["odf-dependencies"]["requires"][version] = dict(hub_requires)
+    return catalog
+
+
+def _to_pins(*packages, version="4.21.8-rhodf"):
+    return {
+        package: {"to": {"channel": "stable-4.21", "version": version}}
+        for package in packages
+    }
+
+
+class TestValidatePinsSatisfyDependencies:
+    """F1: the pins must satisfy odf-dependencies' exact-version requirements."""
+
+    REQUIRES = {"ocs-operator": "4.21.8-rhodf", "recipe": "4.21.8-rhodf"}
+
+    def test_complete_pins_pass(self):
+        catalog = _dependency_catalog(self.REQUIRES)
+        pins = _to_pins("odf-operator", "odf-dependencies", "ocs-operator", "recipe")
+        disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+
+    def test_unpinned_dependency_raises(self):
+        catalog = _dependency_catalog(self.REQUIRES)
+        pins = _to_pins("odf-operator", "odf-dependencies", "ocs-operator")
+        with pytest.raises(PinnedCatalogViolation, match="requires recipe"):
+            disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+
+    def test_dependency_pinned_to_another_build_raises(self):
+        catalog = _dependency_catalog(
+            self.REQUIRES, versions=("4.21.8-rhodf", "4.21.9-rhodf")
+        )
+        pins = _to_pins("odf-operator", "odf-dependencies", "ocs-operator")
+        pins.update(_to_pins("recipe", version="4.21.9-rhodf"))
+        with pytest.raises(PinnedCatalogViolation, match="pinned to 4.21.9-rhodf"):
+            disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+
+    def test_required_build_missing_from_the_catalog_is_called_out(self):
+        catalog = _dependency_catalog({"gone": "4.21.8-rhodf"})
+        catalog["gone"]["versions"] = {"4.21.1-rhodf": {"stable-4.21"}}
+        pins = _to_pins("odf-operator", "odf-dependencies")
+        with pytest.raises(PinnedCatalogViolation, match="no build with this version"):
+            disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+
+    def test_all_problems_are_reported_at_once(self):
+        catalog = _dependency_catalog(self.REQUIRES)
+        pins = _to_pins("odf-operator", "odf-dependencies")
+        with pytest.raises(PinnedCatalogViolation) as exc_info:
+            disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+        assert "ocs-operator" in str(exc_info.value)
+        assert "recipe" in str(exc_info.value)
+
+    def test_hub_package_not_pinned_is_not_checked(self):
+        """ODF < 4.18 has no odf-dependencies."""
+        catalog = _dependency_catalog(self.REQUIRES)
+        disconnected.validate_pins_satisfy_dependencies(
+            catalog, _to_pins("odf-operator")
+        )
+
+    def test_hub_without_declared_dependencies_is_not_checked(self):
+        catalog = _dependency_catalog({})
+        disconnected.validate_pins_satisfy_dependencies(
+            catalog, _to_pins("odf-operator", "odf-dependencies")
+        )
+
+    def test_version_range_expression_only_requires_a_pin(self):
+        catalog = _dependency_catalog({"recipe": ">=4.21.0 <4.22.0"})
+        pins = _to_pins("odf-operator", "odf-dependencies", "recipe")
+        disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+
+    def test_both_sides_of_an_upgrade_are_checked(self):
+        catalog = _dependency_catalog(
+            {"recipe": "4.21.8-rhodf"}, versions=("4.21.8-rhodf", "4.21.9-rhodf")
+        )
+        catalog["odf-dependencies"]["requires"]["4.21.9-rhodf"] = {
+            "recipe": "4.21.9-rhodf"
+        }
+
+        def pin(version):
+            return {"channel": "stable-4.21", "version": version}
+
+        pins = {
+            "odf-dependencies": {
+                "from": pin("4.21.8-rhodf"),
+                "to": pin("4.21.9-rhodf"),
+            },
+            # the "to" side of recipe is missing
+            "recipe": {"from": pin("4.21.8-rhodf")},
+        }
+        with pytest.raises(PinnedCatalogViolation, match=r"\(to\) requires recipe"):
+            disconnected.validate_pins_satisfy_dependencies(catalog, pins)
+
+    def test_resolve_pinned_versions_fails_before_mirroring(self, render):
+        """Wired into the install resolver, with a realistic opm render."""
+        documents = []
+        for package in ("odf-operator", "ocs-operator", "recipe"):
+            documents += build_catalog_documents(
+                package, ["4.21.8-rhodf"], "stable-4.21"
+            )
+        documents += build_catalog_documents(
+            "odf-dependencies", ["4.21.8-rhodf"], "stable-4.21"
+        )
+        documents[-2]["properties"] += [
+            {
+                "type": "olm.package.required",
+                "value": {"packageName": name, "versionRange": "4.21.8-rhodf"},
+            }
+            for name in ("ocs-operator", "recipe", "cephcsi-operator")
+        ]
+        packages = ["odf-operator", "odf-dependencies", "ocs-operator", "recipe"]
+        catalog = render(documents, packages)
+
+        # cephcsi-operator is required but is not in the package list
+        with pytest.raises(PinnedCatalogViolation, match="cephcsi-operator"):
+            TestResolvePinnedVersions._resolve(
+                catalog, packages, z_minus_n=0, minor_version="4.21"
+            )
+
+    def test_resolve_pinned_upgrade_versions_validates_too(self, render):
+        documents = []
+        for package in ("odf-operator", "ocs-operator"):
+            documents += build_catalog_documents(
+                package, ["4.21.10-rhodf", "4.21.18-rhodf"], "stable-4.21"
+            )
+        documents += build_catalog_documents(
+            "odf-dependencies", ["4.21.10-rhodf", "4.21.18-rhodf"], "stable-4.21"
+        )
+        for document in documents:
+            if document.get("name") == "odf-dependencies.v4.21.18-rhodf":
+                document["properties"].append(
+                    {
+                        "type": "olm.package.required",
+                        "value": {
+                            "packageName": "recipe",
+                            "versionRange": "4.21.18-rhodf",
+                        },
+                    }
+                )
+        packages = ["odf-operator", "odf-dependencies", "ocs-operator"]
+        catalog = render(documents, packages)
+
+        import unittest.mock as mock
+
+        with mock.patch.object(disconnected, "_render_catalog", return_value=catalog):
+            with pytest.raises(PinnedCatalogViolation, match="requires recipe"):
+                disconnected.resolve_pinned_upgrade_versions(
+                    index_image="index:v4.21",
+                    packages=packages,
+                    from_minor="4.21",
+                    target_minor="4.21",
+                    from_version="4.21.10-rhodf",
+                    to_version="4.21.18-rhodf",
+                )
+
+
+class TestValidateIndexMatchesTarget:
+    """§7(c): a live index older than the target ODF minor is rejected."""
+
+    @pytest.mark.parametrize(
+        "index_image,target",
+        [
+            ("registry.redhat.io/redhat/redhat-operator-index:v4.22", "4.22"),
+            ("registry.redhat.io/redhat/redhat-operator-index:v4.22", "4.21"),
+            # dev catalogs are not tagged with the OCP version
+            ("quay.io/rhceph-dev/ocs-registry:4.22.13-2.konflux", "4.22"),
+            ("quay.io/rhceph-dev/ocs-registry:latest-stable-4.22", "4.22"),
+        ],
+    )
+    def test_accepted(self, index_image, target):
+        disconnected.validate_index_matches_target(index_image, target)
+
+    def test_index_older_than_target_is_rejected(self):
+        with pytest.raises(UnexpectedDeploymentConfiguration, match="4.21.*4.22"):
+            disconnected.validate_index_matches_target(
+                "registry.redhat.io/redhat/redhat-operator-index:v4.21", "4.22"
+            )
+
+    def test_minor_is_compared_numerically(self):
+        disconnected.validate_index_matches_target(
+            "registry.redhat.io/redhat/redhat-operator-index:v4.10", "4.9"
+        )
+        with pytest.raises(UnexpectedDeploymentConfiguration):
+            disconnected.validate_index_matches_target(
+                "registry.redhat.io/redhat/redhat-operator-index:v4.9", "4.10"
+            )
+
+
+class TestPackageListPerOdfVersion:
+    """F2: the 4.22+ list matches what odf-dependencies requires on GA."""
+
+    def test_stale_packages_are_gone(self):
+        from ocs_ci.ocs import constants
+
+        for minor in ("4.22", "4.23"):
+            packages = constants.DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION[minor]
+            assert "ceph-volsync-plugin-operator" not in packages
+            assert "cnsa-dependencies" not in packages
+            assert "ocs-tls-profiles" in packages
+            assert len(packages) == len(set(packages)), "duplicate package"
+
+    def test_older_lists_are_unchanged(self):
+        from ocs_ci.ocs import constants
+
+        packages = constants.DISCON_CL_REQUIRED_PACKAGES_PER_ODF_VERSION
+        assert "cnsa-dependencies" in packages["4.20"]
+        assert packages["4.21"] == packages["4.20"]
+        assert set(packages["4.22"]) == (
+            set(packages["4.20"]) - {"cnsa-dependencies"}
+        ) | {"ocs-tls-profiles"}
